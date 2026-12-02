@@ -52,10 +52,11 @@ export class LineWork {
   minC: Int32Array;
   cellCostFilled: Int32Array;
   cellCostEmpty: Int32Array;
-  // Weighted-placement DP tables.
-  dpW: Int32Array;
-  wPrefF: Int32Array;
-  wPrefE: Int32Array;
+  // Weighted-placement DP tables. Float64: prefix sums / DP totals over
+  // weights up to INF32 (1e9) overflow Int32 after ~3 cells (H3).
+  dpW: Float64Array;
+  wPrefF: Float64Array;
+  wPrefE: Float64Array;
   outPlace: Uint8Array;
 
   constructor(maxN: number, maxK: number) {
@@ -79,9 +80,9 @@ export class LineWork {
     this.prob = new Float64Array(maxN);
     this.cellCostFilled = new Int32Array(maxN);
     this.cellCostEmpty = new Int32Array(maxN);
-    this.dpW = new Int32Array(cells);
-    this.wPrefF = new Int32Array(maxN + 1);
-    this.wPrefE = new Int32Array(maxN + 1);
+    this.dpW = new Float64Array(cells);
+    this.wPrefF = new Float64Array(maxN + 1);
+    this.wPrefE = new Float64Array(maxN + 1);
     this.outPlace = new Uint8Array(maxN);
     this.lastForced = 0;
   }
@@ -334,6 +335,42 @@ export function lineProbabilities(
 }
 
 const INF32 = 1000000000;
+// Float64 infinity for weighted-placement DP totals (H3): sums of weights
+// up to INF32 over up to 70 cells reach ~7e10, far above Int32 range.
+const INF64 = 1e15;
+
+// Cap-safe helpers for conditional min-flip costs (H1/H2). C1/C0 are the
+// min-flip costs of a line conditioned on a cell being filled / empty,
+// measured against the *current* grid (lineFlipDeltas). Flipping the cell
+// changes its own flip cost by 1, so the min cost *after* the flip is
+// min(Cs+1, Co-1), where Cs is the current value's conditional cost and Co
+// the opposite value's. INF32 means "no valid placement with that value".
+export function minCostAfterFlip(Cs: number, Co: number): number {
+  const a = Cs >= INF32 ? INF32 : Cs + 1;
+  const b = Co >= INF32 ? INF32 : Co - 1;
+  return Math.min(a, b);
+}
+
+// True single-cell flip delta: post-flip line minimum minus current line
+// minimum M (H1). The old code used Co - M, which is 0 whenever the
+// opposite value is unreachable-or-expensive in the old grid (e.g. a 1x1
+// [1] line, current empty: Co=1, M=1, delta 0, but flipping really drops
+// the line cost 1 -> 0).
+export function flipDelta(Cs: number, Co: number, M: number): number {
+  return minCostAfterFlip(Cs, Co) - M;
+}
+
+// Transformed bestPlacement weights for one cell of the *other* line (H2):
+// the weight of setting the cell to v must be the other line's true minimum
+// *after* that setting, not its conditional cost against the current grid.
+// Staying put costs the line minimum M = min(C1, C0); moving costs
+// minCostAfterFlip(current, opposite).
+// Returns [wF, wE].
+export function transformedWeights(C1: number, C0: number, cur: number): [number, number] {
+  const M = Math.min(C1, C0);
+  if (cur === FILLED) return [M, minCostAfterFlip(C1, C0)];
+  return [minCostAfterFlip(C0, C1), M];
+}
 
 // Min-flips line DP (min-plus version of solveLine): the minimum number of
 // cells to flip so the line satisfies its clue, plus, for every cell, the
@@ -495,26 +532,26 @@ export function bestPlacement(
     wPrefF[i + 1] = wPrefF[i] + wF[i];
     wPrefE[i + 1] = wPrefE[i] + wE[i];
   }
-  dp.fill(INF32, 0, (n + 1) * S);
+  dp.fill(INF64, 0, (n + 1) * S);
   dp[0] = 0;
   for (let i = 1; i <= n; i++) {
     const row = i * S;
     const prow = (i - 1) * S;
     const a0 = dp[prow];
-    dp[row] = a0 >= INF32 ? INF32 : a0 + wE[i - 1];
+    dp[row] = a0 >= INF64 ? INF64 : a0 + wE[i - 1];
     for (let j = 1; j <= k; j++) {
       let v = dp[prow + j];
-      if (v < INF32) v += wE[i - 1];
+      if (v < INF64) v += wE[i - 1];
       const b = clue[j - 1];
       if (i >= b) {
         const x = i - b;
-        let bv = INF32;
-        if (x === 0) bv = j - 1 === 0 ? 0 : INF32;
+        let bv = INF64;
+        if (x === 0) bv = j - 1 === 0 ? 0 : INF64;
         else {
           const t = dp[(x - 1) * S + (j - 1)];
-          if (t < INF32) bv = t + wE[x - 1];
+          if (t < INF64) bv = t + wE[x - 1];
         }
-        if (bv < INF32) {
+        if (bv < INF64) {
           const cand = bv + (wPrefF[i] - wPrefF[x]);
           if (cand < v) v = cand;
         }
@@ -534,13 +571,13 @@ export function bestPlacement(
       const b = clue[j - 1];
       if (i >= b) {
         const x = i - b;
-        let bv = INF32;
-        if (x === 0) bv = j - 1 === 0 ? 0 : INF32;
+        let bv = INF64;
+        if (x === 0) bv = j - 1 === 0 ? 0 : INF64;
         else {
           const t = dp[(x - 1) * S + (j - 1)];
-          if (t < INF32) bv = t + wE[x - 1];
+          if (t < INF64) bv = t + wE[x - 1];
         }
-        if (bv < INF32 && dp[i * S + j] === bv + (wPrefF[i] - wPrefF[x])) tookBlock = true;
+        if (bv < INF64 && dp[i * S + j] === bv + (wPrefF[i] - wPrefF[x])) tookBlock = true;
       }
     }
     if (tookBlock) {
@@ -747,8 +784,14 @@ export class NonogramSolver {
   bestD0: number;
   bestD1: number;
   nodes: number;
+  // H4: deterministic branch variant (0 = default). Later phases retry an
+  // unsolved instance with a different variant so the search does not
+  // repeat an identical prefix: variant 1 reverses the branch value order
+  // and the candidate tie-break; variant 2 prioritises row/column
+  // probability disagreement over tightness when ordering candidates.
+  variant: number;
 
-  constructor(W: number, H: number, rowClues: number[][], colClues: number[][], wk: WorkCounter) {
+  constructor(W: number, H: number, rowClues: number[][], colClues: number[][], wk: WorkCounter, variant = 0) {
     this.W = W;
     this.H = H;
     this.rowClues = rowClues;
@@ -764,6 +807,7 @@ export class NonogramSolver {
     this.bestD0 = 0;
     this.bestD1 = 0;
     this.nodes = 0;
+    this.variant = variant;
   }
 
   // Probe: copy the current grid, fix one cell, propagate on the copy.
@@ -812,7 +856,11 @@ export class NonogramSolver {
     else kMax = unk;
 
     // Candidates: most constrained first (fewest unknowns in row+column),
-    // ties by lowest flat index (deterministic).
+    // ties by lowest flat index (deterministic). The counting-DP ordering
+    // (review item C) was tried and reverted: on i006 it raised the work
+    // to solve from 30.7M to 54.2M, because every probe round paid for a
+    // full counting-DP pass over all lines. H4 variants only change the
+    // deterministic tie-break / direction, at no extra DP cost.
     const cand: number[] = [];
     for (let i = 0; i < m.grid.length; i++) if (m.grid[i] === UNKNOWN) cand.push(i);
     cand.sort((a, b) => {
@@ -820,7 +868,8 @@ export class NonogramSolver {
       const yb = (b / this.W) | 0;
       const sa = m.rowUnk[ya] + m.colUnk[a - ya * this.W];
       const sb = m.rowUnk[yb] + m.colUnk[b - yb * this.W];
-      return sa - sb || a - b;
+      if (sa !== sb) return this.variant === 2 ? sb - sa : sa - sb;
+      return this.variant === 1 ? b - a : a - b;
     });
     const take = Math.min(kMax, cand.length);
 
@@ -894,12 +943,18 @@ export class NonogramSolver {
     const w1 = pRow * pCol;
     const w0 = (1 - pRow) * (1 - pCol);
     const ph = w1 + w0 > 0 ? w1 / (w1 + w0) : 0.5;
-    return ph >= 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    const order = ph >= 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    // H4 variant 1 tries the less likely value first (different prefix).
+    return this.variant === 1 ? order.reverse() : order;
   }
 
   // Depth-first search with trail rollback.
-  // Returns 'solved' | 'failed' | 'budget'.
-  dfs(): string {
+  // Returns 'solved' | 'failed' | 'budget' | 'deep'.
+  // H8: deterministic depth guard — beyond MAX_DEPTH the search returns
+  // the distinct status 'deep' (an unfinished result, not a proof of
+  // failure) instead of recursing until the stack overflows.
+  dfs(depth = 0): string {
+    if (depth > 4000) return 'deep';
     for (;;) {
       const r = this.main.propagate();
       if (r === 1) return 'failed';
@@ -918,11 +973,11 @@ export class NonogramSolver {
       const cp = this.main.trailLen;
       for (const v of order) {
         this.main.setCell(idx, v);
-        const r2 = this.dfs();
+        const r2 = this.dfs(depth + 1);
         if (r2 === 'solved') return 'solved';
-        if (r2 === 'budget') {
+        if (r2 === 'budget' || r2 === 'deep') {
           this.main.undo(cp);
-          return 'budget';
+          return r2;
         }
         this.main.undo(cp);
       }
@@ -989,10 +1044,57 @@ export class LocalSearch {
     this.colDelta = new Int32Array(N);
     this.wF = new Int32Array(Math.max(W, H));
     this.wE = new Int32Array(Math.max(W, H));
+    this.initGrid();
     for (let y = 0; y < H; y++) this.recomputeRow(y);
     for (let x = 0; x < W; x++) this.recomputeCol(x);
     this.bestCost = this.totalCost();
     this.bestGrid = new Uint8Array(this.grid);
+  }
+
+  // F: start from the exact propagator's root grid instead of all-empty.
+  // Known cells come from propagation to a fixed point; unknown cells are
+  // completed row by row with weighted placements (column transformed
+  // weights), with forced cells hard-respected (opposite weight = INF32).
+  // On any propagation failure / budget exhaustion, fall back to the old
+  // all-empty start. The result is a complete grid whose rows already
+  // satisfy their clues, instead of a blank grid with every line violated.
+  initGrid(): void {
+    const N = this.W * this.H;
+    this.grid.fill(EMPTY);
+    let forced: Uint8Array | null = null;
+    try {
+      const solver = new NonogramSolver(this.W, this.H, this.rowClues, this.colClues, this.wk);
+      if (solver.main.propagate() === 0 && solver.main.unknown < N) {
+        forced = new Uint8Array(solver.main.grid);
+      }
+    } catch {
+      forced = null;
+    }
+    if (!forced) return;
+    for (let i = 0; i < N; i++) this.grid[i] = forced[i] === UNKNOWN ? EMPTY : forced[i];
+    if (forced.every((v) => v !== UNKNOWN)) return; // already complete
+    for (let y = 0; y < this.H; y++) this.recomputeRow(y);
+    for (let x = 0; x < this.W; x++) this.recomputeCol(x);
+    for (let y = 0; y < this.H; y++) {
+      if (this.wk.used > this.wk.limit) return;
+      for (let x = 0; x < this.W; x++) {
+        const [wf, we] = transformedWeights(this.colCF[x][y], this.colCE[x][y], this.grid[y * this.W + x]);
+        this.wF[x] = wf;
+        this.wE[x] = we;
+        if (forced[y * this.W + x] === FILLED) this.wE[x] = INF32;
+        else if (forced[y * this.W + x] === EMPTY) this.wF[x] = INF32;
+      }
+      bestPlacement(this.lw, this.wF, this.wE, this.W, this.rowClues[y], this.wk);
+      const place = this.lw.outPlace;
+      const changed: number[] = [];
+      for (let x = 0; x < this.W; x++) {
+        const v = place[x] ? FILLED : EMPTY;
+        if (forced[y * this.W + x] !== UNKNOWN && v !== forced[y * this.W + x]) continue; // never override a forced cell
+        if (this.grid[y * this.W + x] !== v) { this.grid[y * this.W + x] = v; changed.push(x); }
+      }
+      this.recomputeRow(y);
+      for (const x of changed) this.recomputeCol(x);
+    }
   }
 
   recomputeRow(y: number): void {
@@ -1002,7 +1104,10 @@ export class LocalSearch {
     this.rowCE[y].set(this.lw.cellCostEmpty.subarray(0, this.W));
     for (let x = 0; x < this.W; x++) {
       const idx = y * this.W + x;
-      this.rowDelta[idx] = (this.grid[idx] === FILLED ? this.rowCE[y][x] : this.rowCF[y][x]) - this.rowCost[y];
+      // H1: true post-flip line minimum minus current line minimum.
+      this.rowDelta[idx] = this.grid[idx] === FILLED
+        ? flipDelta(this.rowCF[y][x], this.rowCE[y][x], this.rowCost[y])
+        : flipDelta(this.rowCE[y][x], this.rowCF[y][x], this.rowCost[y]);
     }
   }
 
@@ -1013,7 +1118,10 @@ export class LocalSearch {
     this.colCE[x].set(this.lw.cellCostEmpty.subarray(0, this.H));
     for (let y = 0; y < this.H; y++) {
       const idx = y * this.W + x;
-      this.colDelta[idx] = (this.grid[idx] === FILLED ? this.colCE[x][y] : this.colCF[x][y]) - this.colCost[x];
+      // H1: see recomputeRow.
+      this.colDelta[idx] = this.grid[idx] === FILLED
+        ? flipDelta(this.colCF[x][y], this.colCE[x][y], this.colCost[x])
+        : flipDelta(this.colCE[x][y], this.colCF[x][y], this.colCost[x]);
     }
   }
 
@@ -1031,15 +1139,27 @@ export class LocalSearch {
   }
 
   // One coordinate-descent sweep set; returns true when solved.
+  // H2: bestPlacement weights are the *transformed* other-line costs
+  // (true minimum after the setting), and `cur` is the true current total
+  // for this line (row minimum + sum of column minima), so the predicted
+  // change pc - cur equals the actual total-cost change of the move.
+  // H6: the budget is checked before every atomic place+recompute
+  // operation, not once per sweep; aborting mid-sweep leaves the cached
+  // costs consistent with the grid because no partial move is applied.
   coordinateDescent(): boolean {
     for (let sweep = 0; sweep < 30; sweep++) {
       if (this.wk.used > this.wk.limit) return false;
       let improved = false;
       for (let y = 0; y < this.H; y++) {
-        for (let x = 0; x < this.W; x++) { this.wF[x] = this.colCF[x][y]; this.wE[x] = this.colCE[x][y]; }
-        const pc = bestPlacement(this.lw, this.wF, this.wE, this.W, this.rowClues[y], this.wk);
+        if (this.wk.used > this.wk.limit) return false;
         let cur = this.rowCost[y];
-        for (let x = 0; x < this.W; x++) cur += this.grid[y * this.W + x] === FILLED ? this.colCF[x][y] : this.colCE[x][y];
+        for (let x = 0; x < this.W; x++) {
+          const [wf, we] = transformedWeights(this.colCF[x][y], this.colCE[x][y], this.grid[y * this.W + x]);
+          this.wF[x] = wf;
+          this.wE[x] = we;
+          cur += Math.min(this.colCF[x][y], this.colCE[x][y]);
+        }
+        const pc = bestPlacement(this.lw, this.wF, this.wE, this.W, this.rowClues[y], this.wk);
         if (pc < cur) {
           const place = this.lw.outPlace;
           const changed: number[] = [];
@@ -1053,10 +1173,15 @@ export class LocalSearch {
         }
       }
       for (let x = 0; x < this.W; x++) {
-        for (let y = 0; y < this.H; y++) { this.wF[y] = this.rowCF[y][x]; this.wE[y] = this.rowCE[y][x]; }
-        const pc = bestPlacement(this.lw, this.wF, this.wE, this.H, this.colClues[x], this.wk);
+        if (this.wk.used > this.wk.limit) return false;
         let cur = this.colCost[x];
-        for (let y = 0; y < this.H; y++) cur += this.grid[y * this.W + x] === FILLED ? this.rowCF[y][x] : this.rowCE[y][x];
+        for (let y = 0; y < this.H; y++) {
+          const [wf, we] = transformedWeights(this.rowCF[y][x], this.rowCE[y][x], this.grid[y * this.W + x]);
+          this.wF[y] = wf;
+          this.wE[y] = we;
+          cur += Math.min(this.rowCF[y][x], this.rowCE[y][x]);
+        }
+        const pc = bestPlacement(this.lw, this.wF, this.wE, this.H, this.colClues[x], this.wk);
         if (pc < cur) {
           const place = this.lw.outPlace;
           const changed: number[] = [];
@@ -1076,18 +1201,24 @@ export class LocalSearch {
   }
 
   // Greedy single-cell flips; returns true when solved.
+  // H6: budget checked before applying the chosen flip (the atomic
+  // flip+recompute), so an abort never leaves cached costs inconsistent.
+  // H7: the O(N) best-flip scan is uncounted DP work, so each scan is
+  // charged N work units (conservative bookkeeping, not wall clock).
   singleCellDescent(): boolean {
+    const N = this.W * this.H;
     for (let flips = 0; flips < 200000; flips++) {
       if (this.wk.used > this.wk.limit) return false;
       if (this.totalCost() === 0) return true;
       let bi = -1;
       let bd = 0;
-      const N = this.W * this.H;
       for (let i = 0; i < N; i++) {
         const d = this.rowDelta[i] + this.colDelta[i];
         if (d < bd) { bd = d; bi = i; }
       }
+      this.wk.used += N;
       if (bi < 0) return false;
+      if (this.wk.used > this.wk.limit) return false;
       this.grid[bi] = this.grid[bi] === FILLED ? EMPTY : FILLED;
       const y = (bi / this.W) | 0;
       const x = bi - y * this.W;
@@ -1120,8 +1251,11 @@ export class LocalSearch {
     if (pick.isRow) {
       const y = pick.id;
       for (let x = 0; x < this.W; x++) {
-        this.wF[x] = this.colCF[x][y] + (this.grid[y * this.W + x] === FILLED ? pen : 0);
-        this.wE[x] = this.colCE[x][y] + (this.grid[y * this.W + x] === EMPTY ? pen : 0);
+        // H2: transform to true post-setting minima first, then penalise
+        // keeping the current value (diversity penalty on the stay weight).
+        const [wf, we] = transformedWeights(this.colCF[x][y], this.colCE[x][y], this.grid[y * this.W + x]);
+        this.wF[x] = wf + (this.grid[y * this.W + x] === FILLED ? pen : 0);
+        this.wE[x] = we + (this.grid[y * this.W + x] === EMPTY ? pen : 0);
       }
       bestPlacement(this.lw, this.wF, this.wE, this.W, this.rowClues[y], this.wk);
       const place = this.lw.outPlace;
@@ -1135,8 +1269,10 @@ export class LocalSearch {
     } else {
       const x = pick.id;
       for (let y = 0; y < this.H; y++) {
-        this.wF[y] = this.rowCF[y][x] + (this.grid[y * this.W + x] === FILLED ? pen : 0);
-        this.wE[y] = this.rowCE[y][x] + (this.grid[y * this.W + x] === EMPTY ? pen : 0);
+        // H2: transform first, then penalise keeping the current value.
+        const [wf, we] = transformedWeights(this.rowCF[y][x], this.rowCE[y][x], this.grid[y * this.W + x]);
+        this.wF[y] = wf + (this.grid[y * this.W + x] === FILLED ? pen : 0);
+        this.wE[y] = we + (this.grid[y * this.W + x] === EMPTY ? pen : 0);
       }
       bestPlacement(this.lw, this.wF, this.wE, this.H, this.colClues[x], this.wk);
       const place = this.lw.outPlace;
@@ -1182,17 +1318,58 @@ export interface Puzzle {
   H: number;
   rows: number[][];
   cols: number[][];
+  // M21: set when the clues failed to parse but the header was usable;
+  // such an instance is never solved, only given a format-valid fallback.
+  parseFailed?: boolean;
 }
 
 export function parsePuzzle(id: string, text: string): Puzzle {
-  const lines = text.trim().split('\n');
-  const [W, H] = lines[0].split(' ').map(Number);
-  const clue = (l: string): number[] => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
+  // M20: parse per the official grammar — fields separated by any
+  // whitespace, no assumption of exactly one space. Throws on malformed
+  // input (the caller writes a format-valid fallback instead of silently
+  // skipping the instance, M21).
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 1) throw new Error(`puzzle ${id}: empty file`);
+  const head = lines[0].trim().split(/\s+/);
+  if (head.length !== 2) throw new Error(`puzzle ${id}: bad header ${JSON.stringify(lines[0])}`);
+  const W = Number(head[0]);
+  const H = Number(head[1]);
+  if (!Number.isInteger(W) || !Number.isInteger(H) || W <= 0 || H <= 0) {
+    throw new Error(`puzzle ${id}: bad dimensions ${JSON.stringify(lines[0])}`);
+  }
+  if (lines.length < 1 + H + W) {
+    throw new Error(`puzzle ${id}: expected ${1 + H + W} lines, got ${lines.length}`);
+  }
+  const clue = (l: string, what: string): number[] => {
+    const t = l.trim();
+    if (t === '' || t === '0') return [];
+    const parts = t.split(/\s+/).map(Number);
+    for (const v of parts) {
+      if (!Number.isInteger(v) || v < 0) throw new Error(`puzzle ${id}: bad clue ${what}: ${JSON.stringify(l)}`);
+    }
+    return parts;
+  };
   const rows: number[][] = [];
   const cols: number[][] = [];
-  for (let y = 0; y < H; y++) rows.push(clue(lines[1 + y]));
-  for (let x = 0; x < W; x++) cols.push(clue(lines[1 + H + x]));
+  for (let y = 0; y < H; y++) rows.push(clue(lines[1 + y], `row ${y}`));
+  for (let x = 0; x < W; x++) cols.push(clue(lines[1 + H + x], `col ${x}`));
   return { id, W, H, rows, cols };
+}
+
+// Best-effort header read for a puzzle whose clues failed to parse (M21):
+// if the dimensions are known, a format-valid all-empty fallback can still
+// be written. Returns null when even the header is unusable.
+export function parsePuzzleHeader(id: string, text: string): { W: number; H: number } | null {
+  try {
+    const first = text.trim().split(/\r?\n/)[0].trim().split(/\s+/);
+    if (first.length !== 2) return null;
+    const W = Number(first[0]);
+    const H = Number(first[1]);
+    if (!Number.isInteger(W) || !Number.isInteger(H) || W <= 0 || H <= 0) return null;
+    return { W, H };
+  } catch {
+    return null;
+  }
 }
 
 export function gridToText(grid: Uint8Array, W: number, H: number): string {
@@ -1219,11 +1396,17 @@ export interface AttemptResult {
   grid: Uint8Array;
 }
 
-function solveOne(p: Puzzle, wk: WorkCounter, cap: number): AttemptResult {
+function solveOne(p: Puzzle, wk: WorkCounter, cap: number, variant = 0): AttemptResult {
   wk.limit = wk.used + cap;
-  const solver = new NonogramSolver(p.W, p.H, p.rows, p.cols, wk);
-  const status = solver.solve();
-  return { status, workUsed: wk.used, nodes: solver.nodes, grid: solver.main.grid };
+  try {
+    const solver = new NonogramSolver(p.W, p.H, p.rows, p.cols, wk, variant);
+    const status = solver.solve();
+    return { status, workUsed: wk.used, nodes: solver.nodes, grid: solver.main.grid };
+  } catch {
+    // M21: a solver exception never kills the whole set; this instance
+    // falls back to the all-empty grid written up front (M24).
+    return { status: 'error', workUsed: wk.used, nodes: 0, grid: new Uint8Array(p.W * p.H) };
+  }
 }
 
 function main(): void {
@@ -1232,11 +1415,42 @@ function main(): void {
   const ids = readdirSync(I).sort();
   const puzzles: Puzzle[] = [];
   for (const id of ids) {
+    // M21: every readable instance gets an output, even when parsing or
+    // solving fails. Only a directory entry with no readable puzzle.txt
+    // and no usable header is excluded (nothing is known about it).
+    let text: string;
     try {
-      const text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
-      puzzles.push(parsePuzzle(id, text));
+      text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
     } catch {
-      // Unreadable instance: nothing to write for it.
+      console.error(`instance ${id}: puzzle.txt unreadable, skipped`);
+      continue;
+    }
+    try {
+      puzzles.push(parsePuzzle(id, text));
+    } catch (e) {
+      console.error(`instance ${id}: parse failed (${e instanceof Error ? e.message : e}), writing fallback`);
+      const hdr = parsePuzzleHeader(id, text);
+      if (!hdr) continue;
+      puzzles.push({
+        id,
+        W: hdr.W,
+        H: hdr.H,
+        rows: Array.from({ length: hdr.H }, () => [] as number[]),
+        cols: Array.from({ length: hdr.W }, () => [] as number[]),
+        parseFailed: true,
+      });
+    }
+  }
+
+  // M24: write a format-valid fallback for every instance up front, then
+  // overwrite with solved / partial grids as they are produced, so a
+  // later crash never leaves an already-known instance without output.
+  for (const p of puzzles) {
+    try {
+      mkdirSync(join(O, p.id), { recursive: true });
+      writeFileSync(join(O, p.id, 'solution.txt'), gridToText(new Uint8Array(p.W * p.H), p.W, p.H));
+    } catch (e) {
+      console.error(`instance ${p.id}: fallback write failed (${e instanceof Error ? e.message : e})`);
     }
   }
 
@@ -1244,43 +1458,92 @@ function main(): void {
   const order = [...puzzles].sort((a, b) => a.W * a.H - b.W * b.H);
   const results = new Map<string, AttemptResult>();
 
-  // Exact search in three phases (40/40/20 of the DFS budget), smallest
-  // instances first; unused budget rolls into later phases.
+  // Exact search in three phases (40/40/20 of the DFS budget).
+  // H5: each phase has two stages. Stage A gives every unsolved instance
+  // a guaranteed minimum first slice (2% of the phase budget), so no
+  // instance can be starved by earlier ones. Stage B hands out
+  // continuation slices only after every unsolved instance has had its
+  // first slice, to instances that ran out of budget ('budget'/'deep'),
+  // smallest first, at 3x their size-weighted share of the stage-B pool,
+  // with proportions recomputed over the remaining unsolved instances
+  // each pass; unused budget rolls into later passes/phases. Slices must
+  // stay large because each attempt restarts DFS from scratch: a 1x
+  // share (~12M for i006) can never finish a search that needs ~31M in
+  // one run, which is why the first version of this fix scored 400,000.
+  // H4: later phases use a different deterministic branch variant, so a
+  // retry does not repeat an identical search prefix.
   const phaseEnds = [DFS_WORK * 0.4, DFS_WORK * 0.8, DFS_WORK];
   for (let phase = 0; phase < 3; phase++) {
     const phaseEnd = phaseEnds[phase];
-    const pending = order.filter((p) => {
-      const r = results.get(p.id);
-      return !r || r.status !== 'solved';
-    });
-    if (pending.length === 0) break;
-    const pendingCells = pending.reduce((s, p) => s + p.W * p.H, 0);
-    for (const p of pending) {
-      if (wk.used >= phaseEnd) break;
-      const prev = results.get(p.id);
-      if (prev && prev.status === 'solved') continue;
-      // Fair-share cap (3x the size-weighted share of this phase), bounded
-      // by what the phase has left. Unused budget rolls into later phases.
-      const phaseBudget = phaseEnd - (phase === 0 ? 0 : phaseEnds[phase - 1]);
-      const share = (p.W * p.H / pendingCells) * phaseBudget * 3;
-      const cap = Math.min(phaseEnd - wk.used, share);
-      if (cap <= 0) break;
-      const res = solveOne(p, wk, cap);
-      if (res.status === 'solved' || !results.has(p.id)) {
-        results.set(p.id, res);
-      } else if (res.status === 'budget') {
-        // Keep the furthest attempt's grid as the fallback base.
-        results.set(p.id, res);
+    const phaseBudget = phaseEnd - (phase === 0 ? 0 : phaseEnds[phase - 1]);
+    // Stage A: guaranteed minimum first slice for every unsolved instance.
+    const minFirst = phaseBudget * 0.02;
+    {
+      const pending = order.filter((p) => {
+        if (p.parseFailed) return false;
+        const r = results.get(p.id);
+        return !r || r.status !== 'solved';
+      });
+      for (const p of pending) {
+        if (wk.used >= phaseEnd) break;
+        const cap = Math.min(phaseEnd - wk.used, minFirst);
+        if (cap <= 0) break;
+        const res = solveOne(p, wk, cap, phase);
+        const prev = results.get(p.id);
+        if (res.status === 'solved' || !prev) {
+          results.set(p.id, res);
+        } else if (res.status === 'budget' || res.status === 'deep') {
+          results.set(p.id, res);
+        } else {
+          // 'failed'/'error': record the status (so later stages do not
+          // retry the identical search) but keep the furthest grid seen.
+          results.set(p.id, { ...res, grid: prev.grid });
+        }
       }
-      void prev;
+    }
+    // Stage B: continuation slices for instances that ran out of budget.
+    for (let pass = 0; ; pass++) {
+      if (wk.used >= phaseEnd) break;
+      const cont = order.filter((p) => {
+        if (p.parseFailed) return false;
+        const r = results.get(p.id);
+        return !!r && r.status !== 'solved' && (r.status === 'budget' || r.status === 'deep');
+      });
+      if (cont.length === 0) break;
+      const pool = phaseEnd - wk.used;
+      const contCells = cont.reduce((s, p) => s + p.W * p.H, 0);
+      let spent = false;
+      for (const p of cont) {
+        if (wk.used >= phaseEnd) break;
+        const share = (p.W * p.H / contCells) * pool * 3;
+        const cap = Math.min(phaseEnd - wk.used, share);
+        if (cap <= 0) break;
+        spent = true;
+        const res = solveOne(p, wk, cap, phase);
+        const prev = results.get(p.id);
+        if (res.status === 'solved') {
+          results.set(p.id, res);
+        } else if (res.status === 'budget' || res.status === 'deep') {
+          results.set(p.id, res);
+        } else if (prev) {
+          // 'failed'/'error': record the status (so the next pass does
+          // not retry the identical search) but keep the furthest grid.
+          results.set(p.id, { ...res, grid: prev.grid });
+        }
+      }
+      if (!spent) break;
+      void pass;
     }
   }
 
   // Local-search bonus attempts for instances the exact search could not
-  // solve, sharing the second half of the budget. A local-search grid is
-  // only used when it reaches total cost 0 (verified again before writing).
+  // solve, sharing the rest of the budget. A local-search grid is only
+  // used when it reaches total cost 0 (verified again before writing).
+  // H5: each instance first gets a 1x size-weighted share of the
+  // remaining budget (recomputed per instance as earlier ones use less).
   const lsEnd = TOTAL_WORK;
   const lsPending = order.filter((p) => {
+    if (p.parseFailed) return false;
     const r = results.get(p.id);
     return !r || r.status !== 'solved';
   });
@@ -1291,12 +1554,16 @@ function main(): void {
       return !r || r.status !== 'solved';
     });
     const remainingCells = remaining.reduce((s, q) => s + q.W * q.H, 0);
-    const cap = Math.min(lsEnd - wk.used, (p.W * p.H / remainingCells) * (lsEnd - wk.used) * 2);
+    const cap = Math.min(lsEnd - wk.used, (p.W * p.H / remainingCells) * (lsEnd - wk.used));
     if (cap <= 0) break;
     wk.limit = wk.used + cap;
-    const ls = new LocalSearch(p.W, p.H, p.rows, p.cols, wk);
-    if (ls.run(60)) {
-      results.set(p.id, { status: 'solved', workUsed: wk.used, nodes: 0, grid: new Uint8Array(ls.grid) });
+    try {
+      const ls = new LocalSearch(p.W, p.H, p.rows, p.cols, wk);
+      if (ls.run(60)) {
+        results.set(p.id, { status: 'solved', workUsed: wk.used, nodes: 0, grid: new Uint8Array(ls.grid) });
+      }
+    } catch (e) {
+      console.error(`instance ${p.id}: local search failed (${e instanceof Error ? e.message : e})`);
     }
   }
 
@@ -1304,10 +1571,14 @@ function main(): void {
   // deterministic fallback (partial assignments kept, unknowns empty).
   // Every written grid is re-verified when it claims to be solved; a grid
   // that fails verification is replaced by the all-empty fallback.
+  // M21: one instance's write failure never blocks the others.
   for (const p of puzzles) {
-    const res = results.get(p.id);
-    let text: string;
-    if (res && res.status === 'solved') {
+    try {
+      const res = results.get(p.id);
+      let text: string;
+      if (p.parseFailed) {
+        text = gridToText(new Uint8Array(p.W * p.H), p.W, p.H);
+      } else if (res && res.status === 'solved') {
       const check = new NonogramSolver(p.W, p.H, p.rows, p.cols, { used: 0, limit: 0 });
       check.main.grid.set(res.grid);
       text = check.main.verify() ? gridToText(res.grid, p.W, p.H) : gridToText(new Uint8Array(p.W * p.H), p.W, p.H);
@@ -1318,6 +1589,9 @@ function main(): void {
     }
     mkdirSync(join(O, p.id), { recursive: true });
     writeFileSync(join(O, p.id, 'solution.txt'), text);
+    } catch (e) {
+      console.error(`instance ${p.id}: solution write failed (${e instanceof Error ? e.message : e})`);
+    }
   }
 }
 
